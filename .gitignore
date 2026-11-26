@@ -16,3 +16,6 @@ node_modules/
 __pycache__/
 .venv/
 venv/
+/vendor/
+/tmp-probe/
+.phpunit.cache/

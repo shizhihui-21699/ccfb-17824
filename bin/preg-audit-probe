@@ -1,0 +1,150 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Probe one PCRE pattern/input under JIT off/on.
+ *
+ * This deliberately reports preg_last_error() instead of teaching a length
+ * threshold: JIT and non-JIT builds can fail at different input sizes and may
+ * return PREG_JIT_STACKLIMIT_ERROR rather than PREG_BACKTRACK_LIMIT_ERROR.
+ */
+
+$autoload = __DIR__ . '/../vendor/autoload.php';
+if (is_file($autoload)) {
+    require $autoload;
+}
+
+/**
+ * @return array{mode:string, fn:string, pattern:string, input:string, json:bool}
+ */
+function probe_parse_args(array $argv): array
+{
+    $mode = 'both';
+    $fn = 'preg_match';
+    $json = false;
+    $positional = [];
+    foreach (array_slice($argv, 1) as $arg) {
+        if (str_starts_with($arg, '--jit=')) {
+            $mode = substr($arg, 6);
+        } elseif (str_starts_with($arg, '--fn=')) {
+            $fn = substr($arg, 5);
+        } elseif ($arg === '--json') {
+            $json = true;
+        } elseif ($arg === '--child') {
+            // handled by caller
+        } else {
+            $positional[] = $arg;
+        }
+    }
+
+    if (\count($positional) < 2) {
+        fwrite(STDERR, "usage: preg-audit probe [--jit=both|off|on] [--fn=preg_match] <pattern> <input-file|->\n");
+        exit(2);
+    }
+
+    [$pattern, $inputFile] = $positional;
+    if ($inputFile === '-') {
+        $input = stream_get_contents(STDIN);
+    } else {
+        $input = file_get_contents($inputFile);
+    }
+    if ($input === false) {
+        fwrite(STDERR, "cannot read input: {$inputFile}\n");
+        exit(2);
+    }
+
+    return ['mode' => $mode, 'fn' => $fn, 'pattern' => $pattern, 'input' => $input, 'json' => $json];
+}
+
+if (($argv[1] ?? '') === '--child') {
+    $fn = 'preg_match';
+    $pattern = null;
+    $inputFile = null;
+    foreach (array_slice($argv, 2) as $arg) {
+        if (str_starts_with($arg, '--fn=')) {
+            $fn = substr($arg, 5);
+        } elseif ($pattern === null) {
+            $pattern = $arg;
+        } else {
+            $inputFile = $arg;
+        }
+    }
+    $input = $inputFile === '-' ? stream_get_contents(STDIN) : file_get_contents((string) $inputFile);
+    $result = match ($fn) {
+        'preg_match_all' => @preg_match_all($pattern, $input),
+        'preg_replace' => @preg_replace($pattern, '', $input),
+        'preg_split' => @preg_split($pattern, $input),
+        default => @preg_match($pattern, $input),
+    };
+    $error = preg_last_error();
+    $names = array_flip(array_filter(get_defined_constants(), static fn($k): bool => str_starts_with($k, 'PREG_') && str_ends_with($k, '_ERROR'), ARRAY_FILTER_USE_KEY));
+    echo json_encode([
+        'jit' => ini_get('opcache.jit'),
+        'jit_buffer_size' => ini_get('opcache.jit_buffer_size'),
+        'backtrack_limit' => ini_get('pcre.backtrack_limit'),
+        'recursion_limit' => ini_get('pcre.recursion_limit'),
+        'function' => $fn,
+        'result_type' => gettype($result),
+        'result' => \is_scalar($result) ? $result : (\is_array($result) ? 'array(' . \count($result) . ')' : null),
+        'error_code' => $error,
+        'error_name' => $names[$error] ?? 'UNKNOWN',
+    ], JSON_UNESCAPED_UNICODE) . "\n";
+    exit($error === PREG_NO_ERROR ? 0 : 1);
+}
+
+$opts = probe_parse_args($argv);
+$inputFile = tempnam(sys_get_temp_dir(), 'preg-audit-input-');
+file_put_contents($inputFile, $opts['input']);
+register_shutdown_function(static function () use ($inputFile): void {
+    @unlink($inputFile);
+});
+
+$modes = $opts['mode'] === 'both' ? ['off', 'on'] : [$opts['mode']];
+$rows = [];
+$anyError = false;
+foreach ($modes as $jit) {
+    $ini = $jit === 'on'
+        ? ['-d', 'opcache.enable_cli=1', '-d', 'opcache.jit=tracing', '-d', 'opcache.jit_buffer_size=64M']
+        : ['-d', 'opcache.enable_cli=0', '-d', 'opcache.jit=disable'];
+    $cmd = array_merge(
+        [PHP_BINARY],
+        $ini,
+        [__FILE__, '--child', '--fn=' . $opts['fn'], $opts['pattern'], $inputFile],
+    );
+    $descriptor = [1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+    $proc = proc_open($cmd, $descriptor, $pipes);
+    $out = stream_get_contents($pipes[1]);
+    $err = stream_get_contents($pipes[2]);
+    $code = proc_close($proc);
+    $data = json_decode(trim((string) $out), true);
+    if (!\is_array($data)) {
+        $data = ['jit_mode' => $jit, 'probe_exit' => $code, 'stderr' => trim($err)];
+        $anyError = true;
+    } else {
+        $data['requested_jit'] = $jit;
+        if ((int) ($data['error_code'] ?? 0) !== PREG_NO_ERROR || $code !== 0) {
+            $anyError = true;
+        }
+    }
+    $rows[] = $data;
+}
+
+if ($opts['json']) {
+    echo json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE) . "\n";
+} else {
+    foreach ($rows as $row) {
+        echo sprintf(
+            "JIT %-3s effective=%-8s result=%s error=%s(%s) backtrack_limit=%s\n",
+            $row['requested_jit'] ?? '?',
+            $row['jit'] ?? '?',
+            $row['result_type'] ?? '?',
+            $row['error_name'] ?? '?',
+            $row['error_code'] ?? '?',
+            $row['backtrack_limit'] ?? '?',
+        );
+    }
+}
+
+exit($anyError ? 1 : 0);

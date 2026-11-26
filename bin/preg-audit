@@ -1,0 +1,28 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * preg-error-audit CLI entry point.
+ */
+
+$autoloadCandidates = [
+    __DIR__ . '/../vendor/autoload.php',
+    __DIR__ . '/../../../autoload.php', // composer bin symlink/install
+];
+
+foreach ($autoloadCandidates as $candidate) {
+    if (is_file($candidate)) {
+        require $candidate;
+        break;
+    }
+}
+
+if (!class_exists(\PregAudit\Application::class)) {
+    fwrite(STDERR, "preg-audit: autoloader not found. Run 'composer install'.\n");
+    exit(2);
+}
+
+$app = new \PregAudit\Application();
+exit($app->run($argv));

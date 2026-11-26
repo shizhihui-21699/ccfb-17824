@@ -1,0 +1,21 @@
+{
+    "name": "cc-feedback/preg-error-audit",
+    "description": "Audit and repair PHP PCRE calls that confuse false/null failure with no match.",
+    "type": "project",
+    "license": "MIT",
+    "bin": [
+        "bin/preg-audit"
+    ],
+    "autoload": {
+        "psr-4": {
+            "PregAudit\\": "src/"
+        }
+    },
+    "require": {
+        "php": ">=8.1",
+        "nikic/php-parser": "^5.4"
+    },
+    "scripts": {
+        "test": "php tests/run.php"
+    }
+}
